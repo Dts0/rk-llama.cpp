@@ -2,7 +2,8 @@
 set -Eeuo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-BUILD_DIR="${BUILD_DIR:-${ROOT_DIR}/build_rknpu2_release}"
+BUILD_DIR="${BUILD_DIR:-}"
+CPU_PROFILE="${RKNPU_CPU_PROFILE:-generic}"
 RELEASE_DIR="${RELEASE_DIR:-${ROOT_DIR}/release}"
 JOBS="${JOBS:-$(nproc)}"
 RELEASE_DATE="${RELEASE_DATE:-$(date +%y%m%d)}"
@@ -16,15 +17,16 @@ Usage:
   scripts/build-rknpu2-release.sh [options]
 
 Options:
-  --build-dir DIR    CMake build directory (default: build_rknpu2_release)
+  --build-dir DIR    CMake build directory (default: build_rknpu2_release with optional profile suffix)
   --release-dir DIR  Output directory (default: release)
   --jobs N           Parallel build jobs (default: number of online CPUs)
   --date YYMMDD      Override the release date used in the file name
+  --cpu-profile NAME generic (default), rk3588-dotprod, or rk3588-fp16 (includes dotprod)
   --skip-build       Package an existing build after validating its Git SHA
   -h, --help         Show this help
 
 Environment equivalents:
-  BUILD_DIR, RELEASE_DIR, JOBS, RELEASE_DATE, SOURCE_DATE_EPOCH
+  BUILD_DIR, RELEASE_DIR, JOBS, RELEASE_DATE, SOURCE_DATE_EPOCH, RKNPU_CPU_PROFILE
 EOF
 }
 
@@ -57,6 +59,11 @@ while [[ $# -gt 0 ]]; do
             RELEASE_DATE="$2"
             shift 2
             ;;
+        --cpu-profile)
+            [[ $# -ge 2 ]] || { printf '%s\n' 'Missing value for --cpu-profile' >&2; exit 2; }
+            CPU_PROFILE="$2"
+            shift 2
+            ;;
         --skip-build)
             SKIP_BUILD=1
             shift
@@ -76,7 +83,19 @@ done
 [[ "${JOBS}" =~ ^[1-9][0-9]*$ ]] || { printf 'Invalid job count: %s\n' "${JOBS}" >&2; exit 2; }
 [[ "${RELEASE_DATE}" =~ ^[0-9]{6}$ ]] || { printf 'Invalid release date: %s (expected YYMMDD)\n' "${RELEASE_DATE}" >&2; exit 2; }
 
-BUILD_DIR="$(absolute_path "${BUILD_DIR}")"
+case "${CPU_PROFILE}" in
+    generic)        CPU_ARCH=armv8-a+crc+crypto ;;
+    rk3588-dotprod) CPU_ARCH=armv8.2-a+crc+crypto+dotprod ;;
+    rk3588-fp16)    CPU_ARCH=armv8.2-a+crc+crypto+dotprod+fp16 ;;
+    *) printf 'Unknown CPU profile: %s\n' "${CPU_PROFILE}" >&2; exit 2 ;;
+esac
+PROFILE_SUFFIX=""
+TARGETS="RK3576 and RK3588"
+if [[ "${CPU_PROFILE}" != generic ]]; then
+    PROFILE_SUFFIX="-${CPU_PROFILE}"
+    TARGETS="RK3588"
+fi
+BUILD_DIR="$(absolute_path "${BUILD_DIR:-build_rknpu2_release${PROFILE_SUFFIX}}")"
 RELEASE_DIR="$(absolute_path "${RELEASE_DIR}")"
 
 for command in chmod cmake cmp file find git grep install ldd mktemp mv nproc readelf readlink sed sha256sum tar uname unlink xargs; do
@@ -101,7 +120,7 @@ fi
 FULL_SHA="$(git -C "${ROOT_DIR}" rev-parse HEAD)"
 SHORT_SHA="$(git -C "${ROOT_DIR}" rev-parse --short=9 HEAD)"
 VERSION_TAG="v${RELEASE_DATE}"
-PACKAGE_NAME="rk-llama.cpp-${VERSION_TAG}-${SHORT_SHA}"
+PACKAGE_NAME="rk-llama.cpp-${VERSION_TAG}-${SHORT_SHA}${PROFILE_SUFFIX}"
 ARCHIVE_NAME="${PACKAGE_NAME}.tar.gz"
 RKNNRT="${ROOT_DIR}/ggml/src/ggml-rknpu2/libs/librknnrt.so"
 
@@ -114,7 +133,7 @@ if [[ ${SKIP_BUILD} -eq 0 ]]; then
         -DLLAMA_BUILD_COMMIT="${FULL_SHA}" \
         -DBUILD_SHARED_LIBS=ON \
         -DGGML_NATIVE=OFF \
-        -DGGML_CPU_ARM_ARCH=armv8-a+crc+crypto \
+        -DGGML_CPU_ARM_ARCH="${CPU_ARCH}" \
         -DGGML_RKNPU2=ON \
         -DGGML_RKNPU2_DEBUG=OFF \
         -DLLAMA_BUILD_COMMON=ON \
@@ -131,6 +150,11 @@ if [[ ${SKIP_BUILD} -eq 0 ]]; then
     cmake --build "${BUILD_DIR}" --target llama-server --parallel "${JOBS}"
 fi
 
+if ! grep -Fxq "GGML_CPU_ARM_ARCH:STRING=${CPU_ARCH}" "${BUILD_DIR}/CMakeCache.txt" ||
+   ! grep -Fxq 'GGML_NATIVE:BOOL=OFF' "${BUILD_DIR}/CMakeCache.txt"; then
+    printf 'Build does not match CPU profile %s\n' "${CPU_PROFILE}" >&2
+    exit 1
+fi
 BUILD_BIN="${BUILD_DIR}/bin"
 SERVER="${BUILD_BIN}/llama-server"
 
@@ -210,9 +234,10 @@ Usage:
 
 Environment overrides:
   MODEL, RKNPU_DEVICE, HOST, PORT, THREADS, THREADS_BATCH,
-  PARALLEL, CTX_SIZE, CACHE_RAM, BATCH_SIZE, UBATCH_SIZE,
+  PARALLEL, CTX_SIZE, CACHE_RAM, BATCH_SIZE, UBATCH_SIZE, SPEC_TYPE,
   RKNPU_WEIGHT_CACHE, RKNPU_WEIGHT_CACHE_DIR, RKNPU_WEIGHT_CACHE_REBUILD,
-  RKNPU_EXECUTION_PLAN_CACHE
+  RKNPU_EXECUTION_PLAN_CACHE, RKNPU_REUSE_THREADS, OMP_NUM_THREADS,
+  RKNPU_CPU_MAX_ROWS_Q4_K, RKNPU_CPU_MAX_ROWS_Q6_K, RKNPU_CPU_MAX_ROWS_Q8_0
 
 Examples:
   ./start.sh
@@ -278,6 +303,7 @@ ctx_size="${CTX_SIZE:-32000}"
 cache_ram="${CACHE_RAM:-2048}"
 batch_size="${BATCH_SIZE:-1024}"
 ubatch_size="${UBATCH_SIZE:-256}"
+spec_type="${SPEC_TYPE:-ngram-cache}"
 
 printf 'Starting llama-server: device=%s model=%s listen=%s:%s\n' \
     "${RKNPU_DEVICE}" "${model}" "${host}" "${port}"
@@ -302,7 +328,7 @@ exec "${SERVER}" \
     -fa auto \
     --no-mmproj \
     --reasoning auto \
-    --spec-type ngram-cache \
+    --spec-type "${spec_type}" \
     --spec-draft-n-max 16 \
     --spec-draft-n-min 1 \
     "$@"
@@ -315,8 +341,9 @@ cat > "${PACKAGE_DIR}/README.md" <<EOF
 Release: ${VERSION_TAG}
 Git commit: ${FULL_SHA}
 Architecture: Linux aarch64
-Supported RKNPU targets: RK3576 and RK3588
-CPU baseline: armv8-a+crc+crypto
+Supported RKNPU targets: ${TARGETS}
+CPU profile: ${CPU_PROFILE}
+Required CPU features: ${CPU_ARCH}
 
 ## Start
 
@@ -354,6 +381,9 @@ RKNPU_WEIGHT_CACHE_DIR=/path/to/cache ./start.sh /path/to/model.gguf
 \`\`\`
 
 Set \`RKNPU_WEIGHT_CACHE=0\` or \`RKNPU_EXECUTION_PLAN_CACHE=0\` to disable either cache. Set \`RKNPU_WEIGHT_CACHE_REBUILD=1\` for one run to replace the weight entries used by that process. Weight cache entries are validated against the model content, SoC and RKNN runtime configuration before use.
+
+Set \`SPEC_TYPE=none\` to disable the default ngram-cache speculation. Check token IDs after changing speculation, CPU features or offload thresholds.
+To keep a four-thread OpenMP team across CPU and NPU graph splits, use \`RKNPU_REUSE_THREADS=1 OMP_NUM_THREADS=4 THREADS=4 THREADS_BATCH=4\`.
 
 The server listens on \`0.0.0.0:8080\` by default. This build does not include
 the embedded Web UI; use the HTTP/OpenAI-compatible API endpoints.

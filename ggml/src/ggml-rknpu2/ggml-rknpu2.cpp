@@ -34,10 +34,6 @@
 #include <type_traits>
 #include <sstream>
 
-#ifdef GGML_RKNPU2_DEBUG
-#include <chrono>
-#endif
-
 #define UNUSED(x) (void)(x)
 
 namespace {
@@ -54,6 +50,30 @@ bool trace_enabled() {
 bool execution_plan_cache_enabled() {
     static const bool enabled = env_flag_enabled("RKNPU_EXECUTION_PLAN_CACHE");
     return enabled;
+}
+
+int cpu_max_rows(ggml_type type) {
+    auto threshold = [](const char * name, int fallback) {
+        const char * value = std::getenv(name);
+        if (value != nullptr) {
+            for (int n : { 0, 1, 2, 4, 8, 16 }) {
+                if (std::to_string(n) == value) {
+                    return n;
+                }
+            }
+            fprintf(stderr, "RKNPU: invalid %s, using %d\n", name, fallback);
+        }
+        return fallback;
+    };
+    static const int q4_k = threshold("RKNPU_CPU_MAX_ROWS_Q4_K", 4);
+    static const int q6_k = threshold("RKNPU_CPU_MAX_ROWS_Q6_K", 0);
+    static const int q8_0 = threshold("RKNPU_CPU_MAX_ROWS_Q8_0", 0);
+    switch (type) {
+        case GGML_TYPE_Q4_K: return q4_k;
+        case GGML_TYPE_Q6_K: return q6_k;
+        case GGML_TYPE_Q8_0: return q8_0;
+        default:             return 0;
+    }
 }
 
 std::once_flag trace_pipeline_once;
@@ -1084,12 +1104,6 @@ static void collect_rknpu_row(const T * src, float * dst, int count, const float
 static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph* cgraph) {
     auto* backend_ctx = (ggml_backend_rknpu_context*)backend->context;
 
-#ifdef GGML_RKNPU2_DEBUG
-    static int64_t t_setup = 0, t_prepA = 0, t_prepC = 0, t_npu = 0, t_collect = 0;
-    static int call_count = 0;
-    int64_t node_t_setup = 0, node_t_prepA = 0, node_t_prepC = 0, node_t_npu = 0, node_t_collect = 0;
-#endif
-
     for (int node_i = 0; node_i < cgraph->n_nodes; node_i++) {
         struct ggml_tensor* node = cgraph->nodes[node_i];
         if (node->op != GGML_OP_MUL_MAT) continue;
@@ -1105,15 +1119,15 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
 
         const int M_op = M > 1 ? rknpu2_calibration::next_power_of_two(M) : M;
 #ifdef GGML_RKNPU2_DEBUG
-        auto t1_start = std::chrono::high_resolution_clock::now();
+        const int64_t t0 = ggml_time_us();
 #endif
         auto plan = get_execution_plan(backend_ctx, src0, M_op);
         if (plan == nullptr) {
             return GGML_STATUS_FAILED;
         }
 #ifdef GGML_RKNPU2_DEBUG
-        auto plan_ready = std::chrono::high_resolution_clock::now();
-        node_t_setup += std::chrono::duration_cast<std::chrono::microseconds>(plan_ready - t1_start).count();
+        const int64_t setup_us = ggml_time_us() - t0;
+        int64_t prep_us = 0, sync_us = 0, run_us = 0, collect_us = 0;
 #endif
 
         const auto * pipeline = plan->pipeline;
@@ -1128,6 +1142,9 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
         const auto & zeros_B_grid = plan->zeros_B_grid;
         const auto & s_vec = plan->hadamard_s_vector;
         const size_t num_active_segments = active_n_segments.size();
+        // Keep the same OpenMP team across CPU and NPU graph splits.
+        static const bool reuse_threads = env_flag_enabled("RKNPU_REUSE_THREADS");
+        const int n_threads = reuse_threads ? std::max((int) num_active_segments, omp_get_max_threads()) : (int) num_active_segments;
         float * dst_data = (float *) get_tensor_real_ptr(dst);
 
         if (trace_enabled()) {
@@ -1184,7 +1201,7 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
 
         for (size_t k_idx = 0; k_idx < plan->k_plans.size(); ++k_idx) {
 #ifdef GGML_RKNPU2_DEBUG
-            auto t2_start = std::chrono::high_resolution_clock::now();
+            const int64_t t1 = ggml_time_us();
 #endif
             auto & k_plan = plan->k_plans[k_idx];
             const auto & k_seg = k_plan.k_segment;
@@ -1301,13 +1318,20 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             }
 
             const bool quantized_A = pipeline->npu_type_a != rknpu2_configuration::NPU_TYPE_FP16;
-            std::vector<std::vector<float>> scales_A_per_segment(num_a_matrices);
-            if (quantized_A) {
-                for (auto & scales : scales_A_per_segment) {
-                    scales.resize(M, 1.0f);
-                }
+            // Workers share the calling thread's scratch space. A single row needs only one scale on the standard path.
+            thread_local std::vector<float> scratch;
+            float single_scale;
+            const size_t n_scales = quantized_A ? num_a_matrices * M : 0;
+            const size_t n_sums = zeros_B_grid.empty() ? 0 : M;
+            const size_t count = n_scales + n_sums;
+            if (count > 1 && scratch.size() < count) {
+                scratch.resize(count);
             }
-            std::vector<float> sum_A(M, 0.0f);
+            float * scales_A = count > 1 ? scratch.data() : &single_scale;
+            float * sum_A = scales_A + n_scales;
+            if (n_sums) {
+                std::fill_n(sum_A, n_sums, 0.0f);
+            }
             {
                 const float * x = (const float *) get_tensor_real_ptr(src1);
                 const int row_stride = (int) (src1->nb[1] / sizeof(float));
@@ -1349,7 +1373,7 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                             }
                         } else {
                             const float divisor = pipeline->npu_type_a == rknpu2_configuration::NPU_TYPE_INT8 ? 127.0f : 7.0f;
-                            float & scale = scales_A_per_segment[idx][m];
+                            float & scale = scales_A[idx * M + m];
                             scale = fp32_abs_max(ready, K_seg_op) / divisor;
                             if (pipeline->npu_type_a == rknpu2_configuration::NPU_TYPE_INT8) {
                                 auto * dst_row = (int8_t *) dst_base + (size_t) m * K_seg_op;
@@ -1373,6 +1397,10 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                 }
                 const size_t row_bytes = (size_t) K_seg_op * (pipeline->npu_type_a == rknpu2_configuration::NPU_TYPE_FP16 ? 2 : 1) /
                                          (pipeline->npu_type_a == rknpu2_configuration::NPU_TYPE_INT4 ? 2 : 1);
+#ifdef GGML_RKNPU2_DEBUG
+                const int64_t sync_start = ggml_time_us();
+                prep_us += sync_start - t1;
+#endif
                 for (size_t idx = 0; idx < num_a_matrices; ++idx) {
                     auto & mem_A = mem_A_segments[idx];
                     if (M < M_op) {
@@ -1380,6 +1408,9 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                     }
                     RKNN_CHECK(rknn_mem_sync(matmul_ctxs[idx]->ctx, mem_A.get(), RKNN_MEMORY_SYNC_TO_DEVICE), "sync A TO_DEVICE");
                 }
+#ifdef GGML_RKNPU2_DEBUG
+                sync_us += ggml_time_us() - sync_start;
+#endif
             }
 
             if (pipeline->use_q4k_staged_int8) {
@@ -1393,15 +1424,12 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             }
 
 #ifdef GGML_RKNPU2_DEBUG
-            auto t3_start = std::chrono::high_resolution_clock::now();
-            node_t_prepA += std::chrono::duration_cast<std::chrono::microseconds>(t3_start - t2_start).count();
-            auto t4_start = std::chrono::high_resolution_clock::now();
-            node_t_prepC += std::chrono::duration_cast<std::chrono::microseconds>(t4_start - t3_start).count();
+            const int64_t t2 = ggml_time_us();
 #endif
 
             {
                 std::atomic<bool> run_failed { false };
-                #pragma omp parallel for num_threads(num_active_segments)
+                #pragma omp parallel for num_threads(n_threads)
                 for (size_t idx = 0; idx < num_active_segments; idx++) {
                     auto & matmul_ctx = matmul_ctxs[idx];
                     auto & mem_A = mem_A_segments[is_lowrank ? idx : 0];
@@ -1438,22 +1466,26 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
             }
 
 #ifdef GGML_RKNPU2_DEBUG
-            auto t5_start = std::chrono::high_resolution_clock::now();
-            node_t_npu += std::chrono::duration_cast<std::chrono::microseconds>(t5_start - t4_start).count();
+            const int64_t t3 = ggml_time_us();
+            run_us += t3 - t2;
+            int64_t t4;
 #endif
             {
-                #pragma omp parallel for num_threads(num_active_segments)
+                #pragma omp parallel for num_threads(n_threads)
                 for (size_t idx = 0; idx < num_active_segments; idx++) {
                     RKNN_CHECK(rknn_mem_sync(matmul_ctxs[idx]->ctx, mem_C_segments[idx].get(), RKNN_MEMORY_SYNC_FROM_DEVICE), "sync C FROM_DEVICE");
                 }
 
+#ifdef GGML_RKNPU2_DEBUG
+                t4 = ggml_time_us();
+                sync_us += t4 - t3;
+#endif
                 const float hadamard_divisor = pipeline->use_hadamard ? (float)K_op : 1.0f;
 
                 auto collect_row = [&](int m) {
                     for (size_t idx = 0; idx < num_active_segments; ++idx) {
                         const auto & segment = active_n_segments[idx];
-                        const auto & scales_A = scales_A_per_segment[is_lowrank ? idx : 0];
-                        const float scale_A = scales_A.empty() ? 1.0f : scales_A[m];
+                        const float scale_A = quantized_A ? scales_A[(is_lowrank ? idx * M : 0) + m] : 1.0f;
                         const float * scales_B = is_lowrank ? lowrank_factors[k_idx * num_active_segments + idx].u.data() :
                                                 (scales_B_grid.empty() ? nullptr : scales_B_grid.data() + k_idx * N + segment.offset_n);
                         const float * zeros_B = is_lowrank ? nullptr :
@@ -1492,30 +1524,15 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                 }
             }
 #ifdef GGML_RKNPU2_DEBUG
-            auto t6_start = std::chrono::high_resolution_clock::now();
-            node_t_collect += std::chrono::duration_cast<std::chrono::microseconds>(t6_start - t5_start).count();
+            collect_us += ggml_time_us() - t4;
 #endif
         }
-    }
-
 #ifdef GGML_RKNPU2_DEBUG
-    t_setup += node_t_setup; t_prepA += node_t_prepA; t_prepC += node_t_prepC;
-    t_npu += node_t_npu; t_collect += node_t_collect;
-    call_count++;
-
-    if (call_count > 0 && call_count % 50 == 0) {
-        int64_t total = t_setup + t_prepA + t_prepC + t_npu + t_collect;
-        if (total > 0) {
-            int64_t avg_total = total / call_count;
-            fprintf(stderr, "\nRKNPU2 profile (%d calls, avg %lld us/call):\n", call_count, (long long)avg_total);
-            fprintf(stderr, "  Setup (ctx+B) : %6.1f%%  %lld us\n", 100.0*t_setup/total, (long long)t_setup/call_count);
-            fprintf(stderr, "  Prep A (quant): %6.1f%%  %lld us\n", 100.0*t_prepA/total, (long long)t_prepA/call_count);
-            fprintf(stderr, "  Prep C         : %6.1f%%  %lld us\n", 100.0*t_prepC/total, (long long)t_prepC/call_count);
-            fprintf(stderr, "  NPU run        : %6.1f%%  %lld us\n", 100.0*t_npu/total, (long long)t_npu/call_count);
-            fprintf(stderr, "  Collect (deq)  : %6.1f%%  %lld us\n", 100.0*t_collect/total, (long long)t_collect/call_count);
-        }
-    }
+        fprintf(stderr, "RKNPU2 profile: %s M=%d M_op=%d K=%d N=%d setup=%lld prep=%lld run=%lld sync=%lld collect=%lld total=%lld us\n",
+                src0->name, M, M_op, K, N, (long long) setup_us, (long long) prep_us, (long long) run_us,
+                (long long) sync_us, (long long) collect_us, (long long) (ggml_time_us() - t0));
 #endif
+    }
 
     return GGML_STATUS_SUCCESS;
 }
@@ -1616,7 +1633,13 @@ static enum ggml_status ggml_backend_rknpu_buffer_init_tensor(ggml_backend_buffe
         size_t size = get_tensor_packed_size(tensor);
         if (size > 0) {
             size_t offset = (uintptr_t)tensor->data - (uintptr_t)ctx->virtual_base;
+#ifdef GGML_RKNPU2_DEBUG
+            const int64_t start = ggml_time_us();
+#endif
             ctx->get_tensor_allocation(offset, size);
+#ifdef GGML_RKNPU2_DEBUG
+            fprintf(stderr, "RKNPU2 profile: alloc %s bytes=%zu us=%lld\n", tensor->name, size, (long long) (ggml_time_us() - start));
+#endif
         }
     }
 
@@ -2143,7 +2166,13 @@ static void ggml_backend_rknpu_buffer_set_tensor(ggml_backend_buffer_t buffer, s
     GGML_ASSERT(offset <= tensor_size && size <= tensor_size - offset);
 
     // Keep the GGUF host copy separate from the native NPU allocation.
+#ifdef GGML_RKNPU2_DEBUG
+    const int64_t copy_start = ggml_time_us();
+#endif
     memmove((uint8_t *) tensor->data + offset, data, size);
+#ifdef GGML_RKNPU2_DEBUG
+    const int64_t copy_us = ggml_time_us() - copy_start;
+#endif
     if (size == 0) {
         return;
     }
@@ -2310,7 +2339,13 @@ static void ggml_backend_rknpu_buffer_set_tensor(ggml_backend_buffer_t buffer, s
     const bool use_weight_cache = rknpu2_weight_cache::enabled() && !use_q4k_exact;
     rknpu2_weight_cache::Descriptor cache_descriptor;
     if (use_weight_cache) {
+#ifdef GGML_RKNPU2_DEBUG
+        const int64_t hash_start = ggml_time_us();
+#endif
         const auto source_hash = rknpu2_weight_cache::hash_source(tensor->data, tensor_size);
+#ifdef GGML_RKNPU2_DEBUG
+        const int64_t load_start = ggml_time_us();
+#endif
         cache_descriptor = build_weight_cache_descriptor(tensor, config, pipeline, k_segments, n_segments, source_hash,
                                                          tensor_size, required_size, get_rknn_runtime_version(sync_ctx), signs);
         std::vector<float> cached_scales;
@@ -2338,7 +2373,14 @@ static void ggml_backend_rknpu_buffer_set_tensor(ggml_backend_buffer_t buffer, s
                 }
                 GGML_ASSERT(u_offset == cached_u.size() && v_offset == cached_v.size());
             }
+#ifdef GGML_RKNPU2_DEBUG
+            const int64_t sync_start = ggml_time_us();
+#endif
             RKNN_CHECK(rknn_mem_sync(sync_ctx, alloc.mem, RKNN_MEMORY_SYNC_TO_DEVICE), "sync cached B TO_DEVICE");
+#ifdef GGML_RKNPU2_DEBUG
+            fprintf(stderr, "RKNPU2 profile: load %s copy=%lld hash=%lld cache=%lld sync=%lld us\n", tensor->name,
+                    (long long) copy_us, (long long) (load_start - hash_start), (long long) (sync_start - load_start), (long long) (ggml_time_us() - sync_start));
+#endif
             std::lock_guard<std::mutex> lock(ctx->mutex);
             ctx->quantized_tensor_scales[tensor] = std::move(cached_scales);
             if (pipeline->use_hadamard) {
@@ -2629,7 +2671,7 @@ static bool ggml_backend_rknpu_device_supports_op(ggml_backend_dev_t dev, const 
                 return false;
             }
 
-            if (src0->type == GGML_TYPE_Q4_K && ggml_nrows(src1) <= 4) {
+            if (ggml_nrows(src1) <= cpu_max_rows(src0->type)) {
                 return false;
             }
             const bool staged_q4k = pipeline->use_q4k_staged_int8 && src0->type == GGML_TYPE_Q4_K;

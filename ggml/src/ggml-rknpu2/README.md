@@ -153,6 +153,28 @@ Because of this double conversion process, you must carefully pair your input GG
 3. **Terrible Case (GGUF Precision < NPU Precision)**<br>
    Upscaling a `Q4_0` model to run on an `FP16` or `INT8` NPU pipeline. Information was irreversibly lost when the model was originally compressed to `Q4_0`. Requantizing it to a higher bit-depth cannot restore the lost accuracy, meaning you will get the poor quality of a 4-bit model while wasting the memory bandwidth and compute resources of an 8-bit or 16-bit model.
 
+### RK3588 tuning
+
+The default release uses `armv8-a+crc+crypto` for the CPU backend. To benchmark other CPU kernels, run `scripts/build-rknpu2-release.sh --cpu-profile rk3588-dotprod` or use `rk3588-fp16` for DOTPROD and FP16. Each profile has a separate default build directory and archive name. Check the CPU features on the target before running a specialized build. Both profiles can change generated tokens, even with greedy sampling.
+
+For a single request on the four big cores, set `OMP_NUM_THREADS` to match the CPU thread count and enable `RKNPU_REUSE_THREADS`. This keeps the OpenMP team size stable when alternating between the CPU and the three NPU cores. It does not change how the matrix is split across NPU cores.
+
+```sh
+RKNPU_DEVICE=RK3588 RKNPU_REUSE_THREADS=1 RKNPU_EXECUTION_PLAN_CACHE=1 OMP_NUM_THREADS=4 taskset -c 4-7 ./build/bin/llama-bench -m model.gguf -t 4 -b 512 -ub 256 -p 128,512,2048 -n 64,256 -r 3
+```
+
+To test small matrix dispatch, set the maximum number of activation rows to leave on the CPU. Accepted values are `0`, `1`, `2`, `4`, `8`, and `16`. Zero disables the row limit. Other NPU eligibility checks still apply. Invalid values use the defaults. Restart the process after changing these settings.
+
+| Variable | Default |
+|---|---:|
+| `RKNPU_CPU_MAX_ROWS_Q4_K` | 4 |
+| `RKNPU_CPU_MAX_ROWS_Q6_K` | 0 |
+| `RKNPU_CPU_MAX_ROWS_Q8_0` | 0 |
+
+Moving a matrix multiplication to the CPU can change its numerical result. Compare the generated token IDs with the original configuration before deploying a change.
+
+Build with `-DGGML_RKNPU2_DEBUG=ON` to log per-matrix timings in microseconds. `M` is the input row count and `M_op` includes padding. The standard path reports plan setup, activation preparation, RKNN execution, memory synchronization, result collection and total time. The total also includes work outside these stages, such as the experimental K256 path. Weight cache hits report host copy, source hash, cache load and synchronization times. Disable profiling for throughput measurements.
+
 ### Native Weight Cache
 
 The native weight cache is disabled by default. Set `RKNPU_WEIGHT_CACHE=1` and `RKNPU_WEIGHT_CACHE_DIR` to store the packed result and reuse it on later starts. This avoids repeating the GGUF dequantization, NPU requantization, and native packing steps:
