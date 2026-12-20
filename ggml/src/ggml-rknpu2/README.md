@@ -163,6 +163,21 @@ For a single request on the four big cores, set `OMP_NUM_THREADS` to match the C
 RKNPU_DEVICE=RK3588 RKNPU_REUSE_THREADS=1 RKNPU_EXECUTION_PLAN_CACHE=1 OMP_NUM_THREADS=4 taskset -c 4-7 ./build/bin/llama-bench -m model.gguf -t 4 -b 512 -ub 256 -p 128,512,2048 -n 64,256 -r 3
 ```
 
+For `W8A8_STANDARD` on RK3588, the backend splits wide matrices into additional tiles when there are multiple input rows and more than 32768 output channels per active NPU core. This speeds up operations such as verifying a draft against a large vocabulary. Each core processes its tiles in order. Single-row decoding, other pipelines and RK3576 keep the original split. The packed weights and on-disk cache format are unchanged.
+
+Set `RKNPU_N_TILE` before startup to limit the width of each tile to `4096`, `8192` (default) or `16384` channels. Use `0` to disable tiling for comparison. Invalid values use the default.
+
+For short code and JSON prompts with Qwen3.5-2B Q8_0 and a matching DFlash model, try these options on RK3588. On RK3576, try `--spec-draft-p-min 0.4`. Compare end-to-end latency with `--spec-type none` on your workload. Long contexts and low draft acceptance can make DFlash slower even with tiling.
+
+```sh
+RKNPU_DEVICE=RK3588 RKNPU_REUSE_THREADS=1 RKNPU_EXECUTION_PLAN_CACHE=1 OMP_NUM_THREADS=4 \
+    taskset -c 4-7 ./build/bin/llama-server -m model.gguf -ngl 99 -t 4 -tb 4 -np 1 -c 12288 -b 512 -ub 256 \
+    -ctk q8_0 -ctv q8_0 -fa auto --kv-unified --cache-ram 0 --ctx-checkpoints 4 --no-warmup --no-mmproj --fit off \
+    --spec-draft-threads 4 --spec-draft-threads-batch 4 \
+    --spec-type draft-dflash --spec-draft-model dflash-q8_0.gguf --spec-draft-ngl 99 \
+    --spec-draft-n-max 7 --spec-draft-n-min 0 --spec-draft-p-min 0 --spec-draft-type-k q4_0 --spec-draft-type-v q4_0
+```
+
 To test small matrix dispatch, set the maximum number of activation rows to leave on the CPU. Accepted values are `0`, `1`, `2`, `4`, `8`, and `16`. Zero disables the row limit. Other NPU eligibility checks still apply. Invalid values use the defaults. Restart the process after changing these settings.
 
 | Variable | Default |

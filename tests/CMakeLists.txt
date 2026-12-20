@@ -449,8 +449,9 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT LLAMA_USE_SYSTEM_GGML)
     target_link_libraries(test-rknpu2-quantization PRIVATE ggml-base)
     add_executable(test-rknpu2-weight-cache test-rknpu2-weight-cache.cpp
         ${RKNPU2_TEST_SOURCE_DIR}/rknpu2-weight-cache.cpp)
+    add_executable(test-rknpu2-segmentation test-rknpu2-segmentation.cpp)
 
-    foreach(TEST_TARGET test-rknpu2-quantization test-rknpu2-weight-cache)
+    foreach(TEST_TARGET test-rknpu2-quantization test-rknpu2-weight-cache test-rknpu2-segmentation)
         target_include_directories(${TEST_TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src
             ${PROJECT_SOURCE_DIR}/ggml/include ${RKNPU2_TEST_SOURCE_DIR})
         target_compile_features(${TEST_TARGET} PRIVATE cxx_std_17)

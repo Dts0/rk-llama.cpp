@@ -6,6 +6,7 @@
 #include "rknpu2-quantization.h"
 #include "rknpu2-calibration.h"
 #include "rknpu2-configuration.h"
+#include "rknpu2-segmentation.h"
 #include "rknpu2-weight-cache.h"
 
 #include <rknn_api.h>
@@ -50,6 +51,22 @@ bool trace_enabled() {
 bool execution_plan_cache_enabled() {
     static const bool enabled = env_flag_enabled("RKNPU_EXECUTION_PLAN_CACHE");
     return enabled;
+}
+
+int matmul_n_tile() {
+    static const int tile = [] {
+        const char * value = std::getenv("RKNPU_N_TILE");
+        if (value != nullptr) {
+            for (int n : { 0, 4096, 8192, 16384 }) {
+                if (std::to_string(n) == value) {
+                    return n;
+                }
+            }
+            fprintf(stderr, "RKNPU: invalid RKNPU_N_TILE, using 8192\n");
+        }
+        return 8192;
+    }();
+    return tile;
 }
 
 int cpu_max_rows(ggml_type type) {
@@ -294,45 +311,14 @@ struct TupleHasher {
 
 // --- Segmenters ---
 
-// Matrix segment information for N dimension
-struct MatrixSegmentN {
-    int offset_n;
-    int size_n;
-    int core_id;
-};
+using rknpu2::MatrixSegmentN;
+using rknpu2::compute_n_segments;
 
 // Matrix segment information for K dimension
 struct MatrixSegmentK {
     int offset_k;
     int size_k;
 };
-
-// Split B-matrix into N-segments for cores
-static std::vector<MatrixSegmentN> compute_n_segments(int N, const std::vector<int>& active_cores, int alignment) {
-    std::vector<MatrixSegmentN> segments;
-    int num_cores = active_cores.size();
-
-    if (num_cores == 0) return segments;
-
-    int base_segment_size = (N / num_cores / alignment) * alignment;
-    int remaining = N - (base_segment_size * num_cores);
-
-    int offset = 0;
-    for (int i = 0; i < num_cores; i++) {
-        MatrixSegmentN seg;
-        seg.offset_n = offset;
-        seg.size_n = base_segment_size;
-        seg.core_id = active_cores[i];
-
-        if (i < remaining / alignment) {
-            seg.size_n += alignment;
-        }
-
-        offset += seg.size_n;
-        segments.push_back(seg);
-    }
-    return segments;
-}
 
 // Split B-matrix into K-segments for hardware limit
 static std::vector<MatrixSegmentK> compute_k_segments(int K_op, int k_limit, int alignment) {
@@ -499,6 +485,7 @@ struct rknpu_execution_plan {
     int K = 0;
     int N = 0;
     int K_op = 0;
+    int n_cores = 0;
     std::vector<MatrixSegmentN> active_n_segments;
     std::vector<float> scales_B_grid;
     std::vector<float> zeros_B_grid;
@@ -523,7 +510,7 @@ struct ggml_backend_rknpu_context {
     // A-matrices cache (M, K, n_offset, npu_type_a, domain_id)
     std::unordered_map<std::tuple<int, int, int, int, int>, std::shared_ptr<rknn_tensor_mem>, TupleHasher> a_buffer_cache;
 
-    // C-matrices cache (M, N, core_id, npu_type_c, domain_id)
+    // C-matrices cache (M, N, segment index, npu_type_c, domain_id)
     std::unordered_map<std::tuple<int, int, int, int, int>, std::shared_ptr<rknn_tensor_mem>, TupleHasher> c_buffer_cache;
 
     // K256 A/C/B buffer caches. Keys include matmul type so LO/HI never alias.
@@ -758,7 +745,9 @@ static std::shared_ptr<rknpu_execution_plan> get_execution_plan(
     }
 
     const auto k_segments = compute_k_segments(plan->K_op, k_limit, pipeline->k_align);
-    const auto n_segments = compute_n_segments(plan->N, config.active_cores, pipeline->n_align);
+    // W8A8 packs complete N blocks in order. Repartition them without changing the cached weights.
+    const bool tile_n = M_op > 1 && config.device_name == "RK3588" && pipeline->pipeline_name == "W8A8_STANDARD";
+    const auto n_segments = compute_n_segments(plan->N, config.active_cores, pipeline->n_align, tile_n ? matmul_n_tile() : 0);
     for (const auto & segment : n_segments) {
         if (segment.size_n > 0) {
             plan->active_n_segments.push_back(segment);
@@ -767,6 +756,7 @@ static std::shared_ptr<rknpu_execution_plan> get_execution_plan(
     if (plan->active_n_segments.empty()) {
         return nullptr;
     }
+    plan->n_cores = (int) std::min(config.active_cores.size(), plan->active_n_segments.size());
 
     auto * buffer_ctx = source_buffer_ctx;
     const bool staged_q4k = pipeline->use_q4k_staged_int8 && src0->type == GGML_TYPE_Q4_K;
@@ -1040,7 +1030,8 @@ static std::shared_ptr<rknpu_execution_plan> get_execution_plan(
             }
 
             const auto & n_segment = plan->active_n_segments[i];
-            auto c_key = std::make_tuple(M_op, n_segment.size_n, n_segment.core_id, (int) pipeline->npu_type_c, domain_id);
+            // All segments must retain their results until collection, including tiles on the same core.
+            auto c_key = std::make_tuple(M_op, n_segment.size_n, (int) i, (int) pipeline->npu_type_c, domain_id);
             k_plan.mem_C_segments[i] = get_tensor_buffer(backend_ctx, matmul_ctx->ctx, matmul_ctx->io_attr.C.size,
                                                          c_key, backend_ctx->c_buffer_cache);
             if (k_plan.mem_C_segments[i] == nullptr) {
@@ -1144,7 +1135,7 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
         const size_t num_active_segments = active_n_segments.size();
         // Keep the same OpenMP team across CPU and NPU graph splits.
         static const bool reuse_threads = env_flag_enabled("RKNPU_REUSE_THREADS");
-        const int n_threads = reuse_threads ? std::max((int) num_active_segments, omp_get_max_threads()) : (int) num_active_segments;
+        const int n_threads = reuse_threads ? std::max(plan->n_cores, omp_get_max_threads()) : plan->n_cores;
         float * dst_data = (float *) get_tensor_real_ptr(dst);
 
         if (trace_enabled()) {
@@ -1429,8 +1420,7 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
 
             {
                 std::atomic<bool> run_failed { false };
-                #pragma omp parallel for num_threads(n_threads)
-                for (size_t idx = 0; idx < num_active_segments; idx++) {
+                auto run_segment = [&](size_t idx) {
                     auto & matmul_ctx = matmul_ctxs[idx];
                     auto & mem_A = mem_A_segments[is_lowrank ? idx : 0];
                     if (matmul_ctx->mem_A_bound != mem_A.get()) {
@@ -1458,6 +1448,14 @@ static enum ggml_status ggml_backend_rknpu_graph_compute(ggml_backend_t backend,
                     }
                     if (ret != RKNN_SUCC) {
                         run_failed = true;
+                    }
+                };
+
+                // Keep tiles for one core on a single worker even if OpenMP reduces the team size.
+                #pragma omp parallel for num_threads(n_threads)
+                for (int core = 0; core < plan->n_cores; ++core) {
+                    for (size_t idx = core; idx < num_active_segments; idx += plan->n_cores) {
+                        run_segment(idx);
                     }
                 }
                 if (run_failed) {
